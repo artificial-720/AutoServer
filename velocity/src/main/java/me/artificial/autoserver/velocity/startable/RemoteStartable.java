@@ -162,6 +162,7 @@ public class RemoteStartable implements Startable {
 
     @Override
     public CompletableFuture<String> stop() {
-        return null;
+        plugin.getLogger().warn("Stopping remote server {} is not supported.", server.getServerInfo().getName());
+        return CompletableFuture.failedFuture(new UnsupportedOperationException("Stopping remote servers is not supported."));
     }
 }

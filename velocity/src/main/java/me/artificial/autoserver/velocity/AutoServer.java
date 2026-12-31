@@ -17,6 +17,7 @@ import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.ProxyServer;
 import com.velocitypowered.api.proxy.ServerConnection;
 import com.velocitypowered.api.proxy.server.RegisteredServer;
+import com.velocitypowered.api.scheduler.ScheduledTask;
 import me.artificial.autoserver.velocity.commands.AutoServerCommand;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
@@ -42,7 +43,10 @@ public class AutoServer {
     private final Configuration config;
     private final Set<UUID> internalTransfers = ConcurrentHashMap.newKeySet();
     private ServerManager serverManager;
-    private RateLimiter rateLimiter;
+    private volatile RateLimiter rateLimiter;
+    private ScheduledTask maintenanceTask;
+    private long currentMaintenanceInterval;
+    private long currentStartRateLimit;
 
     @SuppressWarnings("unused")
     @Inject
@@ -80,18 +84,48 @@ public class AutoServer {
         }
 
         // setup maintenance check
-        proxy.getScheduler()
+        scheduleMaintenanceTask();
+
+        currentStartRateLimit = config.StartRateLimit();
+        rateLimiter = new RateLimiter(currentStartRateLimit);
+
+//        serverManager.refreshServerCache(proxy.getAllServers());
+        logger.info("Successfully enabled AutoServer");
+    }
+
+    public synchronized void reload() {
+        config.reloadConfig();
+        if (serverManager != null) {
+            serverManager.reloadShutdownTasks();
+        }
+        long newRateLimit = config.StartRateLimit();
+        if (rateLimiter == null || newRateLimit != currentStartRateLimit) {
+            currentStartRateLimit = newRateLimit;
+            rateLimiter = new RateLimiter(newRateLimit);
+        }
+        long newMaintenanceInterval = config.getMaintenanceInterval();
+        if (maintenanceTask == null || newMaintenanceInterval != currentMaintenanceInterval) {
+            scheduleMaintenanceTask();
+        }
+    }
+
+    private synchronized void scheduleMaintenanceTask() {
+        if (maintenanceTask != null) {
+            maintenanceTask.cancel();
+            maintenanceTask = null;
+        }
+        long interval = config.getMaintenanceInterval();
+        currentMaintenanceInterval = interval;
+        if (interval <= 0) {
+            return;
+        }
+        maintenanceTask = proxy.getScheduler()
                 .buildTask(this, () -> {
                     logger.trace("Maintenance task running.");
                     serverManager.validateServers(proxy.getAllServers());
                 })
-                .repeat(config.getMaintenanceInterval(), TimeUnit.MINUTES)
+                .repeat(interval, TimeUnit.MINUTES)
                 .schedule();
-
-        rateLimiter = new RateLimiter(config.StartRateLimit());
-
-//        serverManager.refreshServerCache(proxy.getAllServers());
-        logger.info("Successfully enabled AutoServer");
     }
 
     @Subscribe
