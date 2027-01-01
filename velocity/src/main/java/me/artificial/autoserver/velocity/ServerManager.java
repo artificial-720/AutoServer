@@ -24,13 +24,19 @@ import java.util.concurrent.atomic.AtomicReference;
  * and checking the status of servers.
  */
 public class ServerManager {
+    static final int MAX_AUTO_SHUTDOWN_FAILURES = 3;
+
     private final AutoServerLogger logger;
     private final AutoServer plugin;
     private final HashSet<String> startingServers = new HashSet<>();
     private final HashMap<Player, String> queuePlayers = new HashMap<>();
     private final Map<String, ServerStatus> serverStatusCache = new ConcurrentHashMap<>();
-    private final Map<String, ScheduledTask> shutdownScheduledTask = new ConcurrentHashMap<>();
+    private final Map<String, ScheduledShutdown> shutdownScheduledTask = new ConcurrentHashMap<>();
+    private final Set<String> invalidAutoShutdownWarned = ConcurrentHashMap.newKeySet();
+    private final Map<String, Integer> autoShutdownFailures = new ConcurrentHashMap<>();
     private final Object shutdownTaskLock = new Object();
+
+    private record ScheduledShutdown(RegisteredServer server, ScheduledTask task, long delaySeconds) {}
 
     public ServerManager(AutoServer plugin) {
         this.plugin = plugin;
@@ -53,6 +59,7 @@ public class ServerManager {
         }
 
         startingServers.add(serverName);
+        autoShutdownFailures.remove(serverName);
 
         logger.debug("Attempting to start server: {}", serverName);
 
@@ -111,6 +118,16 @@ public class ServerManager {
             return CompletableFuture.completedFuture("Server has players connected.");
         }
 
+        if (automatic) {
+            if (plugin.getConfig().getAutoShutdownDelay(server) <= 0) {
+                logger.info("Skipping automatic shutdown of server {} because auto-shutdown is disabled", serverName);
+                return CompletableFuture.completedFuture("Auto-shutdown is disabled.");
+            }
+            if (!hasValidAutoShutdownConfig(server)) {
+                return CompletableFuture.completedFuture("Auto-shutdown skipped due to invalid stop configuration.");
+            }
+        }
+
         if (getServerStatus(server).isStopping()) {
             logger.debug("Server {} is already stopping", serverName);
             return CompletableFuture.completedFuture("Server is already stopping.");
@@ -119,7 +136,6 @@ public class ServerManager {
         getServerStatus(server).setStatus(ServerStatus.Status.STOPPING);
 
         logger.info("Attempting to stop server: {}", serverName);
-        Startable startableStrategy = getServerStrategy(server);
 
         // Do a long ping to check if server is actually online before trying to stop it
         return isServerOnline(server)
@@ -132,6 +148,19 @@ public class ServerManager {
                         logger.info("Skipping automatic shutdown of server {} because players are connected", serverName);
                         return CompletableFuture.completedFuture("Server has players connected.");
                     }
+                    if (automatic) {
+                        if (plugin.getConfig().getAutoShutdownDelay(server) <= 0) {
+                            aborted.set(true);
+                            logger.info("Skipping automatic shutdown of server {} because auto-shutdown is disabled", serverName);
+                            return CompletableFuture.completedFuture("Auto-shutdown is disabled.");
+                        }
+                        if (!hasValidAutoShutdownConfig(server)) {
+                            aborted.set(true);
+                            return CompletableFuture.completedFuture("Auto-shutdown skipped due to invalid stop configuration.");
+                        }
+                    }
+
+                    Startable startableStrategy = getServerStrategy(server);
 
                     // Finally stop the server using the given strategy
                     return startableStrategy.stop()
@@ -164,7 +193,14 @@ public class ServerManager {
                     } else if (ex != null) {
                         logger.error("Failed to stop server: {}", ex.getMessage());
                         getServerStatus(server).setStatus(ServerStatus.Status.UNKNOWN);
+                        if (automatic) {
+                            int failures = autoShutdownFailures.merge(serverName, 1, Integer::sum);
+                            if (failures >= MAX_AUTO_SHUTDOWN_FAILURES) {
+                                logger.warn("Automatic shutdown for server '{}' failed {} consecutive times; pausing automatic shutdown until a player connects, the server stops, or configuration is reloaded.", serverName, failures);
+                            }
+                        }
                     } else {
+                        autoShutdownFailures.remove(serverName);
                         getServerStatus(server).setStatus(ServerStatus.Status.STOPPED);
                     }
                 });
@@ -247,6 +283,15 @@ public class ServerManager {
             return;
         }
 
+        if (autoShutdownFailures.getOrDefault(serverName, 0) >= MAX_AUTO_SHUTDOWN_FAILURES) {
+            logger.trace("Skipping automatic shutdown of server {} because it exceeded the consecutive failure limit", serverName);
+            return;
+        }
+
+        if (!hasValidAutoShutdownConfig(server)) {
+            return;
+        }
+
         if (!canAutoShutdown(server)) {
             logger.trace("Skipping automatic shutdown of server {} because it is not empty or is stopping", serverName);
             return;
@@ -259,12 +304,26 @@ public class ServerManager {
             }
 
             logger.info("Scheduling shutdown of server {} in {}", serverName, autoShutdownDelay);
-            AtomicReference<ScheduledTask> taskReference = new AtomicReference<>();
+            AtomicReference<ScheduledShutdown> shutdownReference = new AtomicReference<>();
             ScheduledTask scheduledTask = plugin.getProxy().getScheduler()
                     .buildTask(plugin, () -> {
-                        ScheduledTask task = taskReference.get();
-                        if (task != null) {
-                            shutdownScheduledTask.remove(serverName, task);
+                        boolean shouldRun;
+                        synchronized (shutdownTaskLock) {
+                            ScheduledShutdown current = shutdownReference.get();
+                            shouldRun = current != null && shutdownScheduledTask.remove(serverName, current);
+                        }
+                        if (!shouldRun) {
+                            logger.trace("Skipping cancelled or superseded automatic shutdown task for {}", serverName);
+                            return;
+                        }
+
+                        if (plugin.getConfig().getAutoShutdownDelay(server) <= 0) {
+                            logger.info("Skipping automatic shutdown of server {} because auto-shutdown is disabled", serverName);
+                            return;
+                        }
+
+                        if (!hasValidAutoShutdownConfig(server)) {
+                            return;
                         }
 
                         if (!canAutoShutdown(server)) {
@@ -280,20 +339,59 @@ public class ServerManager {
                             }
                         });
                     }).delay(Duration.ofSeconds(autoShutdownDelay)).schedule();
-            taskReference.set(scheduledTask);
-            shutdownScheduledTask.put(serverName, scheduledTask);
+            ScheduledShutdown scheduledShutdown = new ScheduledShutdown(server, scheduledTask, autoShutdownDelay);
+            shutdownReference.set(scheduledShutdown);
+            shutdownScheduledTask.put(serverName, scheduledShutdown);
         }
     }
 
     public void cancelShutdownServer(RegisteredServer server) {
         String serverName = server.getServerInfo().getName();
-        ScheduledTask scheduledTask;
+        autoShutdownFailures.remove(serverName);
+        ScheduledShutdown scheduledShutdown;
         synchronized (shutdownTaskLock) {
-            scheduledTask = shutdownScheduledTask.remove(serverName);
+            scheduledShutdown = shutdownScheduledTask.remove(serverName);
         }
-        if (scheduledTask != null) {
+        if (scheduledShutdown != null) {
             logger.info("Cancelling auto shutdown: {}", serverName);
-            scheduledTask.cancel();
+            scheduledShutdown.task().cancel();
+        }
+    }
+
+    /**
+     * Reconciles scheduled shutdown tasks and automatic-shutdown state after configuration reload.
+     */
+    public void reloadShutdownTasks() {
+        invalidAutoShutdownWarned.clear();
+        autoShutdownFailures.clear();
+
+        List<RegisteredServer> serversToReschedule = new ArrayList<>();
+        synchronized (shutdownTaskLock) {
+            for (Map.Entry<String, ScheduledShutdown> entry : new ArrayList<>(shutdownScheduledTask.entrySet())) {
+                String serverName = entry.getKey();
+                ScheduledShutdown scheduled = entry.getValue();
+                RegisteredServer server = scheduled.server();
+                long newDelay = plugin.getConfig().getAutoShutdownDelay(server);
+
+                if (newDelay <= 0) {
+                    shutdownScheduledTask.remove(serverName, scheduled);
+                    scheduled.task().cancel();
+                    logger.info("Cancelling auto shutdown for {} because auto-shutdown is disabled after reload", serverName);
+                } else if (!hasValidAutoShutdownConfig(server)) {
+                    shutdownScheduledTask.remove(serverName, scheduled);
+                    scheduled.task().cancel();
+                    logger.info("Cancelling auto shutdown for {} because stop configuration is invalid after reload", serverName);
+                } else if (newDelay != scheduled.delaySeconds()) {
+                    shutdownScheduledTask.remove(serverName, scheduled);
+                    scheduled.task().cancel();
+                    logger.info("Rescheduling auto shutdown for {} with updated delay of {} seconds", serverName, newDelay);
+                    serversToReschedule.add(server);
+                }
+            }
+        }
+
+        for (RegisteredServer server : serversToReschedule) {
+            scheduleShutdownServer(server);
         }
     }
 
@@ -307,6 +405,28 @@ public class ServerManager {
                 return null;
             });
         }
+    }
+
+    private boolean hasValidAutoShutdownConfig(RegisteredServer server) {
+        String serverName = server.getServerInfo().getName();
+        Optional<Boolean> remote = plugin.getConfig().isRemoteServer(server);
+        if (remote.isPresent() && remote.get()) {
+            if (invalidAutoShutdownWarned.add(serverName)) {
+                logger.warn("Auto-shutdown is enabled for remote server '{}', but stopping remote servers is not supported. Skipping automatic shutdown.", serverName);
+            }
+            return false;
+        }
+
+        Optional<String> stopCommand = plugin.getConfig().getStopCommand(server);
+        if (stopCommand.isEmpty() || stopCommand.get().isBlank()) {
+            if (invalidAutoShutdownWarned.add(serverName)) {
+                logger.warn("Auto-shutdown is enabled for server '{}', but no stop command is configured. Skipping automatic shutdown.", serverName);
+            }
+            return false;
+        }
+
+        invalidAutoShutdownWarned.remove(serverName);
+        return true;
     }
 
     private boolean canAutoShutdown(RegisteredServer server) {
@@ -355,6 +475,7 @@ public class ServerManager {
                     } catch (IOException ioe) {
                         logger.warn("Socket connection to {} failed after ping error.", serverName);
                         if (!getServerStatus(server).isStarting()) {
+                            autoShutdownFailures.remove(serverName);
                             getServerStatus(server).setStatus(ServerStatus.Status.STOPPED);
                         }
                         return false;
@@ -365,6 +486,7 @@ public class ServerManager {
             logger.debug("ping failed {} is {}offline{}", serverName, AnsiColors.RED, AnsiColors.RESET);
             if (!getServerStatus(server).isStarting()) {
                 // only update to stopped if not in a state of starting
+                autoShutdownFailures.remove(serverName);
                 getServerStatus(server).setStatus(ServerStatus.Status.STOPPED);
             }
             return CompletableFuture.completedFuture(false);
